@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <signal.h>
 #include <time.h>
+#include <atomic>
 #include <android/log.h>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ThangDepZai", __VA_ARGS__)
@@ -22,20 +23,21 @@ struct Vec3 {
     Vec3() : x(0), y(0), z(0) {}
     Vec3(float _x, float _y, float _z) : x(_x), y(_y), z(_z) {}
     Vec3 operator-(const Vec3& o) const { return Vec3(x - o.x, y - o.y, z - o.z); }
-    float Distance(const Vec3& o) const { return sqrtf((x-o.x)*(x-o.x)+(y-o.y)*(y-o.y)+(z-o.z)*(z-o.z)); }
+    float Distance(const Vec3& o) const {
+        return sqrtf((x - o.x) * (x - o.x) + (y - o.y) * (y - o.y) + (z - o.z) * (z - o.z));
+    }
 };
 
 namespace Offsets {
     uintptr_t CurrentMatch = 0x90;
-    uintptr_t MatchStatus = 0x0;
     uintptr_t LocalPlayer = 0x680;
     uintptr_t DictionaryEntities = 0x128;
     uintptr_t Player_IsDead = 0x25F8;
     uintptr_t Player_ShadowBase = 0x58;
     uintptr_t MainCameraTransform = 0x460;
     uintptr_t AimRotation = 0x1C9C;
-    uintptr_t Bone_Head = 8;
-    uintptr_t Bone_Neck = 6;
+    uintptr_t Bone_Head = 0x08;
+    uintptr_t Bone_Neck = 0x06;
 }
 
 struct EspPlayer {
@@ -44,39 +46,39 @@ struct EspPlayer {
     float dist;
 };
 
-static volatile bool g_aimBot = false;
-static volatile bool g_esp = false;
-static volatile float g_fov = 120.0f;
-static volatile float g_smooth = 0.45f;
-static volatile float g_espMaxDist = 300.0f;
-static volatile bool g_antiBan = true;
-static volatile bool g_bypass = true;
-static volatile bool g_hideModule = true;
-static volatile bool g_autoExit = true;
-static volatile bool g_strongBypass = true;
-static volatile bool g_antiScan = true;
-static volatile bool g_detected = false;
-static volatile bool g_bypassActive = false;
-static volatile int g_matchState = 0;
-static volatile uint64_t g_matchEndTime = 0;
-static volatile bool g_matchEnded = false;
+static std::atomic<bool> g_aimBot{false};
+static std::atomic<bool> g_esp{false};
+static std::atomic<float> g_fov{120.0f};
+static std::atomic<float> g_smooth{0.45f};
+static std::atomic<float> g_espMaxDist{300.0f};
+static std::atomic<bool> g_antiBan{true};
+static std::atomic<bool> g_bypass{true};
+static std::atomic<bool> g_hideModule{true};
+static std::atomic<bool> g_autoExit{true};
+static std::atomic<bool> g_strongBypass{true};
+static std::atomic<bool> g_antiScan{true};
+static std::atomic<bool> g_detected{false};
+static std::atomic<bool> g_bypassActive{false};
+static std::atomic<int> g_matchState{0};
+static std::atomic<uint64_t> g_matchEndTime{0};
+static std::atomic<bool> g_matchEnded{false};
+static std::atomic<bool> g_running{false};
 
 static pid_t g_gamePid = -1;
 static uintptr_t g_libil2cppBase = 0;
 static pthread_t g_thread;
-static volatile bool g_running = false;
 
 static EspPlayer g_espList[64];
-static int g_espCount = 0;
+static std::atomic<int> g_espCount{0};
 static Vec3 g_camPos;
 
-uint64_t NowMs() {
+static inline uint64_t NowMs() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
 }
 
-bool FileExists(const char* path) {
+static inline bool FileExists(const char* path) {
     return access(path, F_OK) == 0;
 }
 
@@ -161,9 +163,9 @@ void ForceStopGame() {
     kill(g_gamePid, SIGKILL);
     g_gamePid = -1;
     g_libil2cppBase = 0;
-    g_espCount = 0;
-    g_matchEnded = false;
-    g_matchState = 0;
+    g_espCount.store(0);
+    g_matchEnded.store(false);
+    g_matchState.store(0);
 }
 
 void ResetGuestAccount() {
@@ -175,22 +177,23 @@ void ResetGuestAccount() {
     system("am force-stop com.garena.ffvn");
     g_gamePid = -1;
     g_libil2cppBase = 0;
-    g_espCount = 0;
-    g_matchState = 0;
-    g_matchEnded = false;
+    g_espCount.store(0);
+    g_matchState.store(0);
+    g_matchEnded.store(false);
     LOGI("Reset guest account done");
 }
 
 void StrongBypass() {
-    if (!g_strongBypass) return;
+    if (!g_strongBypass.load()) return;
     if (DetectFrida() || DetectDebugger() || DetectEmulator() || DetectRootArtifacts()) {
-        g_bypassActive = true;
-        g_aimBot = false;
-        g_esp = false;
+        g_bypassActive.store(true);
+        g_detected.store(true);
+        g_aimBot.store(false);
+        g_esp.store(false);
     } else {
-        g_bypassActive = false;
+        g_bypassActive.store(false);
     }
-    if (g_antiScan) {
+    if (g_antiScan.load()) {
         CleanSuspiciousLogs();
     }
 }
@@ -199,6 +202,7 @@ int FindGamePid(const char* pkg) {
     DIR* dir = opendir("/proc");
     if (!dir) return -1;
     struct dirent* e;
+    int found = -1;
     while ((e = readdir(dir)) != NULL) {
         int pid = atoi(e->d_name);
         if (pid <= 0) continue;
@@ -210,12 +214,12 @@ int FindGamePid(const char* pkg) {
         read(fd, buf, sizeof(buf) - 1);
         close(fd);
         if (strstr(buf, pkg)) {
-            closedir(dir);
-            return pid;
+            found = pid;
+            break;
         }
     }
     closedir(dir);
-    return -1;
+    return found;
 }
 
 uintptr_t FindLibBase(pid_t pid, const char* libName) {
@@ -277,51 +281,28 @@ void SmoothAngle(Vec3& cur, Vec3 target, float smooth) {
     cur.z += (target.z - cur.z) * smooth;
 }
 
-void CheckMatchState(uintptr_t match) {
-    if (!match) {
-        if (g_matchState == 1) {
-            g_matchState = 2;
-            g_matchEndTime = NowMs();
-            g_matchEnded = true;
-        }
-        return;
-    }
-    if (Offsets::MatchStatus == 0) return;
-    int status = ReadAt<int>(match + Offsets::MatchStatus);
-    if (status <= 0 || status > 50) {
-        if (g_matchState == 1) {
-            g_matchState = 2;
-            g_matchEndTime = NowMs();
-            g_matchEnded = true;
-        }
-    } else {
-        g_matchState = 1;
-        g_matchEnded = false;
-    }
-}
-
 void AutoExitIfMatchEnded() {
-    if (!g_autoExit) return;
-    if (!g_matchEnded) return;
-    if (g_matchEndTime == 0) return;
-    uint64_t elapsed = NowMs() - g_matchEndTime;
-    if (elapsed > 4000) {
+    if (!g_autoExit.load()) return;
+    if (!g_matchEnded.load()) return;
+    uint64_t endTime = g_matchEndTime.load();
+    if (endTime == 0) return;
+    if (NowMs() - endTime > 4000) {
         LOGI("Match ended, auto exit game");
         ForceStopGame();
     }
 }
 
 void* EngineLoop(void* arg) {
-    while (g_running) {
+    while (g_running.load()) {
         usleep(12000);
 
         StrongBypass();
-        if (g_bypassActive) {
+        if (g_bypassActive.load()) {
             usleep(1500000);
             continue;
         }
 
-        if (!g_aimBot && !g_esp) continue;
+        if (!g_aimBot.load() && !g_esp.load()) continue;
 
         if (g_gamePid <= 0) {
             g_gamePid = FindGamePid("com.garena.ffvn");
@@ -335,7 +316,8 @@ void* EngineLoop(void* arg) {
         if (kill(g_gamePid, 0) != 0) {
             g_gamePid = -1;
             g_libil2cppBase = 0;
-            g_espCount = 0;
+            g_espCount.store(0);
+            g_matchEnded.store(false);
             continue;
         }
 
@@ -345,11 +327,199 @@ void* EngineLoop(void* arg) {
         }
 
         uintptr_t match = ReadAt<uintptr_t>(g_libil2cppBase + Offsets::CurrentMatch);
-        CheckMatchState(match);
-        AutoExitIfMatchEnded();
-        if (!match) continue;
+        if (!match) {
+            if (g_matchState.load() == 1) {
+                g_matchState.store(2);
+                g_matchEndTime.store(NowMs());
+                g_matchEnded.store(true);
+            }
+            AutoExitIfMatchEnded();
+            continue;
+        } else {
+            g_matchState.store(1);
+            g_matchEnded.store(false);
+        }
 
         uintptr_t local = ReadAt<uintptr_t>(match + Offsets::LocalPlayer);
+        if (!local) continue;
+
+        g_camPos = ReadAt<Vec3>(local + Offsets::MainCameraTransform);
+        uintptr_t aimRot = ReadAt<uintptr_t>(local + Offsets::AimRotation);
+        if (!aimRot) continue;
+
+        uintptr_t dict = ReadAt<uintptr_t>(match + Offsets::DictionaryEntities);
+        if (!dict) continue;
+
+        int count = ReadAt<int>(dict + 0x28);
+        if (count <= 0 || count > 200) { g_espCount.store(0); continue; }
+        uintptr_t list = ReadAt<uintptr_t>(dict + 0x20);
+        if (!list) continue;
+
+        Vec3 bestTarget = {0, 0, 0};
+        float bestDist = g_fov.load();
+        int espIdx = 0;
+        bool doEsp = g_esp.load();
+        bool doAim = g_aimBot.load();
+        float maxDist = g_espMaxDist.load();
+
+        for (int i = 0; i < count && i < 50; i++) {
+            uintptr_t player = ReadAt<uintptr_t>(list + (i * 0x18) + 0x8);
+            if (!player || player == local) continue;
+            if (ReadAt<bool>(player + Offsets::Player_IsDead)) continue;
+
+            uintptr_t shadow = ReadAt<uintptr_t>(player + Offsets::Player_ShadowBase);
+            if (!shadow) continue;
+
+            Vec3 headPos = ReadAt<Vec3>(shadow + Offsets::Bone_Head);
+            Vec3 bodyPos = ReadAt<Vec3>(shadow + Offsets::Bone_Neck);
+            float dist = g_camPos.Distance(headPos);
+
+            if (doEsp && dist <= maxDist && espIdx < 64) {
+                g_espList[espIdx].head = headPos;
+                g_espList[espIdx].body = bodyPos;
+                g_espList[espIdx].dist = dist;
+                espIdx++;
+            }
+
+            if (doAim && dist < bestDist) {
+                bestDist = dist;
+                bestTarget = headPos;
+            }
+        }
+
+        g_espCount.store(espIdx);
+
+        if (doAim && bestTarget.x != 0 && bestTarget.y != 0 && bestTarget.z != 0) {
+            Vec3 targetAngle = CalcAngle(g_camPos, bestTarget);
+            Vec3 cur = ReadAt<Vec3>(aimRot);
+            SmoothAngle(cur, targetAngle, g_smooth.load());
+            WriteAt<Vec3>(aimRot, cur);
+        }
+    }
+    return nullptr;
+}
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeStart(JNIEnv* env, jclass clazz) {
+    if (!g_running.load()) {
+        g_running.store(true);
+        pthread_create(&g_thread, nullptr, EngineLoop, nullptr);
+        pthread_detach(g_thread);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeStop(JNIEnv* env, jclass clazz) {
+    g_running.store(false);
+    g_aimBot.store(false);
+    g_esp.store(false);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAimBot(JNIEnv* env, jclass clazz, jboolean en) {
+    g_aimBot.store(en);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetEsp(JNIEnv* env, jclass clazz, jboolean en) {
+    g_esp.store(en);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetFov(JNIEnv* env, jclass clazz, jint fov) {
+    g_fov.store((float)fov);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetSmooth(JNIEnv* env, jclass clazz, jfloat smooth) {
+    g_smooth.store(smooth);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeGetEspCount(JNIEnv* env, jclass clazz) {
+    return g_espCount.load();
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeGetEspData(JNIEnv* env, jclass clazz) {
+    int n = g_espCount.load();
+    if (n > 64) n = 64;
+    jfloatArray arr = env->NewFloatArray(n * 7);
+    float tmp[64 * 7];
+    for (int i = 0; i < n; i++) {
+        tmp[i * 7 + 0] = g_espList[i].head.x;
+        tmp[i * 7 + 1] = g_espList[i].head.y;
+        tmp[i * 7 + 2] = g_espList[i].head.z;
+        tmp[i * 7 + 3] = g_espList[i].body.x;
+        tmp[i * 7 + 4] = g_espList[i].body.y;
+        tmp[i * 7 + 5] = g_espList[i].body.z;
+        tmp[i * 7 + 6] = g_espList[i].dist;
+    }
+    env->SetFloatArrayRegion(arr, 0, n * 7, tmp);
+    return arr;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeGetCamPos(JNIEnv* env, jclass clazz) {
+    jfloatArray arr = env->NewFloatArray(3);
+    float tmp[3] = {g_camPos.x, g_camPos.y, g_camPos.z};
+    env->SetFloatArrayRegion(arr, 0, 3, tmp);
+    return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAntiBan(JNIEnv* env, jclass clazz, jboolean en) {
+    g_antiBan.store(en);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetBypass(JNIEnv* env, jclass clazz, jboolean en) {
+    g_bypass.store(en);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetHideModule(JNIEnv* env, jclass clazz, jboolean en) {
+    g_hideModule.store(en);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeIsDetected(JNIEnv* env, jclass clazz) {
+    return g_detected.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAutoExit(JNIEnv* env, jclass clazz, jboolean en) {
+    g_autoExit.store(en);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetStrongBypass(JNIEnv* env, jclass clazz, jboolean en) {
+    g_strongBypass.store(en);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAntiScan(JNIEnv* env, jclass clazz, jboolean en) {
+    g_antiScan.store(en);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeIsBypassActive(JNIEnv* env, jclass clazz) {
+    return g_bypassActive.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeIsMatchEnded(JNIEnv* env, jclass clazz) {
+    return g_matchEnded.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeResetGuest(JNIEnv* env, jclass clazz) {
+    ResetGuestAccount();
+}
+
+}(match + Offsets::LocalPlayer);
         if (!local) continue;
 
         g_camPos = ReadAt<Vec3>(local + Offsets::MainCameraTransform);
