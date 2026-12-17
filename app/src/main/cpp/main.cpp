@@ -9,9 +9,10 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/uio.h>
+#include <sys/types.h>
+#include <signal.h>
 #include <time.h>
 #include <android/log.h>
-#include <signal.h>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ThangDepZai", __VA_ARGS__)
 #define PI 3.14159265358979323846f
@@ -26,6 +27,7 @@ struct Vec3 {
 
 namespace Offsets {
     uintptr_t CurrentMatch = 0x90;
+    uintptr_t MatchStatus = 0x0;
     uintptr_t LocalPlayer = 0x680;
     uintptr_t DictionaryEntities = 0x128;
     uintptr_t Player_IsDead = 0x25F8;
@@ -284,6 +286,7 @@ void CheckMatchState(uintptr_t match) {
         }
         return;
     }
+    if (Offsets::MatchStatus == 0) return;
     int status = ReadAt<int>(match + Offsets::MatchStatus);
     if (status <= 0 || status > 50) {
         if (g_matchState == 1) {
@@ -350,6 +353,178 @@ void* EngineLoop(void* arg) {
         if (!local) continue;
 
         g_camPos = ReadAt<Vec3>(local + Offsets::MainCameraTransform);
+        uintptr_t aimRot = ReadAt<uintptr_t>(local + Offsets::AimRotation);
+        if (!aimRot) continue;
+
+        uintptr_t dict = ReadAt<uintptr_t>(match + Offsets::DictionaryEntities);
+        if (!dict) continue;
+
+        int count = ReadAt<int>(dict + 0x28);
+        if (count <= 0 || count > 200) { g_espCount = 0; continue; }
+        uintptr_t list = ReadAt<uintptr_t>(dict + 0x20);
+        if (!list) continue;
+
+        Vec3 bestTarget = {0, 0, 0};
+        float bestDist = g_fov;
+        int espIdx = 0;
+
+        for (int i = 0; i < count && i < 50; i++) {
+            uintptr_t player = ReadAt<uintptr_t>(list + (i * 0x18) + 0x8);
+            if (!player || player == local) continue;
+            if (ReadAt<bool>(player + Offsets::Player_IsDead)) continue;
+
+            uintptr_t shadow = ReadAt<uintptr_t>(player + Offsets::Player_ShadowBase);
+            if (!shadow) continue;
+
+            Vec3 headPos = ReadAt<Vec3>(shadow + Offsets::Bone_Head);
+            Vec3 bodyPos = ReadAt<Vec3>(shadow + Offsets::Bone_Neck);
+            float dist = g_camPos.Distance(headPos);
+
+            if (g_esp && dist <= g_espMaxDist && espIdx < 64) {
+                g_espList[espIdx].head = headPos;
+                g_espList[espIdx].body = bodyPos;
+                g_espList[espIdx].dist = dist;
+                espIdx++;
+            }
+
+            if (g_aimBot && dist < bestDist) {
+                bestDist = dist;
+                bestTarget = headPos;
+            }
+        }
+
+        g_espCount = espIdx;
+
+        if (g_aimBot && bestTarget.x != 0 && bestTarget.y != 0 && bestTarget.z != 0) {
+            Vec3 targetAngle = CalcAngle(g_camPos, bestTarget);
+            Vec3 cur = ReadAt<Vec3>(aimRot);
+            SmoothAngle(cur, targetAngle, g_smooth);
+            WriteAt<Vec3>(aimRot, cur);
+        }
+    }
+    return nullptr;
+}
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeStart(JNIEnv* env, jclass clazz) {
+    if (!g_running) {
+        g_running = true;
+        pthread_create(&g_thread, nullptr, EngineLoop, nullptr);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeStop(JNIEnv* env, jclass clazz) {
+    g_running = false;
+    g_aimBot = false;
+    g_esp = false;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAimBot(JNIEnv* env, jclass clazz, jboolean en) {
+    g_aimBot = en;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetEsp(JNIEnv* env, jclass clazz, jboolean en) {
+    g_esp = en;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetFov(JNIEnv* env, jclass clazz, jint fov) {
+    g_fov = (float)fov;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetSmooth(JNIEnv* env, jclass clazz, jfloat smooth) {
+    g_smooth = smooth;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeGetEspCount(JNIEnv* env, jclass clazz) {
+    return g_espCount;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeGetEspData(JNIEnv* env, jclass clazz) {
+    int n = g_espCount;
+    if (n > 64) n = 64;
+    jfloatArray arr = env->NewFloatArray(n * 7);
+    float tmp[64 * 7];
+    for (int i = 0; i < n; i++) {
+        tmp[i * 7 + 0] = g_espList[i].head.x;
+        tmp[i * 7 + 1] = g_espList[i].head.y;
+        tmp[i * 7 + 2] = g_espList[i].head.z;
+        tmp[i * 7 + 3] = g_espList[i].body.x;
+        tmp[i * 7 + 4] = g_espList[i].body.y;
+        tmp[i * 7 + 5] = g_espList[i].body.z;
+        tmp[i * 7 + 6] = g_espList[i].dist;
+    }
+    env->SetFloatArrayRegion(arr, 0, n * 7, tmp);
+    return arr;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeGetCamPos(JNIEnv* env, jclass clazz) {
+    jfloatArray arr = env->NewFloatArray(3);
+    float tmp[3] = {g_camPos.x, g_camPos.y, g_camPos.z};
+    env->SetFloatArrayRegion(arr, 0, 3, tmp);
+    return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAntiBan(JNIEnv* env, jclass clazz, jboolean en) {
+    g_antiBan = en;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetBypass(JNIEnv* env, jclass clazz, jboolean en) {
+    g_bypass = en;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetHideModule(JNIEnv* env, jclass clazz, jboolean en) {
+    g_hideModule = en;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeIsDetected(JNIEnv* env, jclass clazz) {
+    return g_detected ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAutoExit(JNIEnv* env, jclass clazz, jboolean en) {
+    g_autoExit = en;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetStrongBypass(JNIEnv* env, jclass clazz, jboolean en) {
+    g_strongBypass = en;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeSetAntiScan(JNIEnv* env, jclass clazz, jboolean en) {
+    g_antiScan = en;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeIsBypassActive(JNIEnv* env, jclass clazz) {
+    return g_bypassActive ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeIsMatchEnded(JNIEnv* env, jclass clazz) {
+    return g_matchEnded ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ducthang_thangdepzai_MenuService_nativeResetGuest(JNIEnv* env, jclass clazz) {
+    ResetGuestAccount();
+}
+
+}l + Offsets::MainCameraTransform);
         uintptr_t aimRot = ReadAt<uintptr_t>(local + Offsets::AimRotation);
         if (!aimRot) continue;
 
